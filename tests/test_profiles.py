@@ -184,6 +184,58 @@ class TestProfileInstanceLookup(InstancePoolTestCase):
             asyncio.run(self.manager.find_active_instance_by_profile("user-a"))
         )
 
+    def test_profile_spawn_lock_is_shared_per_profile(self):
+        self._saved_spawn_locks = dict(self.manager._profile_spawn_locks)
+        self.addCleanup(self._restore_spawn_locks)
+        same_first = asyncio.run(self.manager._get_profile_spawn_lock("user-a"))
+        same_second = asyncio.run(self.manager._get_profile_spawn_lock("user-a"))
+        other = asyncio.run(self.manager._get_profile_spawn_lock("user-b"))
+        # 同一 profile 复用同一把锁，不同 profile 互不阻塞
+        self.assertIs(same_first, same_second)
+        self.assertIsNot(same_first, other)
+
+    def _restore_spawn_locks(self):
+        self.manager._profile_spawn_locks.clear()
+        self.manager._profile_spawn_locks.update(self._saved_spawn_locks)
+
+
+class TestProfileSpawnConflict(DataDirTestCase, InstancePoolTestCase):
+    """TC-004：同 profile 已有活跃实例时在启动浏览器前即失败。"""
+
+    def setUp(self):
+        super().setUp()
+        self._saved_spawn_locks = dict(self.manager._profile_spawn_locks)
+        self.addCleanup(self._restore_spawn_locks)
+
+    def _restore_spawn_locks(self):
+        self.manager._profile_spawn_locks.clear()
+        self.manager._profile_spawn_locks.update(self._saved_spawn_locks)
+
+    def _inject_instance(self, instance_id, profile_name):
+        self.manager._instances[instance_id] = {
+            "instance": models.BrowserInstance(
+                instance_id=instance_id, profile_name=profile_name
+            ),
+            "options": models.BrowserOptions(profile_name=profile_name),
+        }
+
+    def test_conflicting_spawn_fails_before_launch(self):
+        self._inject_instance("active-1", "user-a")
+        instance_ids_before = set(self.manager._instances)
+        with self.assertRaises(Exception) as caught:
+            asyncio.run(
+                self.manager.spawn_browser(models.BrowserOptions(profile_name="user-a"))
+            )
+        # 必须是冲突分支的显式异常，而不是启动流程抛出的其他错误
+        self.assertEqual(type(caught.exception), Exception)
+        self.assertEqual(
+            str(caught.exception),
+            "Profile 'user-a' already has an active instance: active-1",
+        )
+        # 冲突分支在 launch 之前返回：实例池与磁盘目录均不得变化
+        self.assertEqual(set(self.manager._instances), instance_ids_before)
+        self.assertFalse((self.data_root / "profiles").exists())
+
 
 class TestDefaultBehavior(unittest.TestCase):
     """TC-005：不传 profile_name 时默认行为不变。"""

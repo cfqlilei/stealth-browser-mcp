@@ -1,6 +1,7 @@
 """Default locations for files the server reads and writes."""
 
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Optional
@@ -8,6 +9,7 @@ from typing import Optional
 APP_NAME = "stealth-browser-mcp"
 DATA_DIR_ENV = "STEALTH_BROWSER_MCP_DATA_DIR"
 PACKAGE_DIR = Path(__file__).resolve().parent
+PROFILE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 def source_checkout_root() -> Optional[Path]:
@@ -64,6 +66,39 @@ def clone_output_dir() -> Path:
         Path: data_dir() joined with element_clones.
     """
     return data_dir() / "element_clones"
+
+
+def profiles_root() -> Path:
+    """
+    返回持久化浏览器 profile 的根目录。
+
+    Returns:
+        Path: data_dir() 下的 profiles 目录。
+    """
+    return data_dir() / "profiles"
+
+
+def resolve_profile_dir(profile_name: str) -> Path:
+    """
+    校验 profile 名称并返回其在 profiles_root 下的目录。
+
+    本函数不创建目录，目录由浏览器启动流程负责创建。
+
+    Args:
+        profile_name: 需匹配 PROFILE_NAME_PATTERN 的名称。
+
+    Returns:
+        Path: profiles_root() 下的 profile 目录。
+
+    Raises:
+        ValueError: 名称未通过校验时抛出。
+    """
+    if not PROFILE_NAME_PATTERN.fullmatch(profile_name or ""):
+        raise ValueError(
+            "profile_name 只能包含字母、数字、点、下划线和连字符，"
+            "且以字母或数字开头，长度 1-64"
+        )
+    return profiles_root() / profile_name
 
 
 def default_upload_root() -> Path:

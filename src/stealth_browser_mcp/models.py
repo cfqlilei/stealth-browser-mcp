@@ -26,6 +26,7 @@ class BrowserInstance(BaseModel):
     headless: bool = Field(default=False)
     user_agent: Optional[str] = None
     viewport: Dict[str, int] = Field(default_factory=lambda: {"width": 1920, "height": 1080})
+    profile_name: Optional[str] = Field(default=None, description="该实例使用的持久化 profile 名称")
     
     def update_activity(self):
         """Update last activity timestamp."""
@@ -95,6 +96,7 @@ class BrowserOptions(BaseModel):
     block_resources: List[str] = Field(default_factory=list, description="Resource types to block")
     extra_headers: Dict[str, str] = Field(default_factory=dict, description="Extra HTTP headers")
     user_data_dir: Optional[str] = Field(default=None, description="Path to user data directory")
+    profile_name: Optional[str] = Field(default=None, description="持久化 profile 名称，对应数据目录下的 profiles 子目录")
     sandbox: bool = Field(default=True, description="Enable browser sandbox mode")
 
 

@@ -350,6 +350,17 @@ client = Client(
 - `spawn_browser(idle_timeout_seconds=1800)` keeps that instance for 30 minutes of inactivity.
 - `spawn_browser(idle_timeout_seconds=0)` disables idle reaping for that one instance.
 
+**Persistent profiles:**
+
+- `spawn_browser(profile_name="user-a")` stores that instance's cookies and session under `<data dir>/profiles/user-a`. Spawning the same name later restores the logged-in state.
+- Names may contain letters, digits, dots, underscores, and hyphens, must start with a letter or digit, and are 1-64 characters long.
+- `profile_name` is mutually exclusive with `user_data_dir` and with `--user-data-dir` in `browser_args`; passing both fails before the browser starts.
+- Only one active instance may use a profile at a time. A second spawn fails and reports the existing `instance_id`.
+- `close_instance` and idle reaping only stop the browser process; the profile directory is kept.
+- Without `profile_name`, behavior is unchanged: a temporary `uc_*` directory is used and removed on close.
+- Docker: mount the profiles directory to keep sessions across container restarts, for example `-v ./browser-profiles:/app/profiles` (a source checkout uses `/app` as its data directory).
+- Profile directories are never cleaned up automatically. Remove unused ones yourself to control disk usage.
+
 ---
 
 ## Toolbox
@@ -359,7 +370,7 @@ client = Client(
 
 | Tool | Description |
 |------|-------------|
-| `spawn_browser()` | Create a stealth browser instance |
+| `spawn_browser()` | Create a stealth browser instance, optionally with a persistent `profile_name` |
 | `list_instances()` | List active browser sessions |
 | `close_instance()` | Clean shutdown of a browser |
 | `get_instance_state()` | Full browser state information |

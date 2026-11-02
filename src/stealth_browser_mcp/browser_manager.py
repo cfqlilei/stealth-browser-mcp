@@ -17,6 +17,7 @@ from .debug_logger import debug_logger
 from .models import BrowserInstance, BrowserState, BrowserOptions, PageState
 from .persistent_storage import persistent_storage
 from .dynamic_hook_system import dynamic_hook_system
+from .paths import resolve_profile_dir
 from .platform_utils import get_platform_info, check_browser_executable, merge_browser_args
 from .process_cleanup import process_cleanup
 from .proxy_forwarder import AuthenticatedProxyForwarder
@@ -68,6 +69,31 @@ def _parse_nonnegative_int_env(
     return parsed
 
 
+def resolve_spawn_user_data_dir(options: BrowserOptions) -> Optional[str]:
+    """
+    解析 spawn 实际使用的 user_data_dir，并校验 profile_name 与显式目录互斥。
+
+    Args:
+        options (BrowserOptions): 浏览器启动选项。
+
+    Returns:
+        Optional[str]: 传 profile_name 时为解析出的持久目录，否则原样返回 user_data_dir。
+
+    Raises:
+        ValueError: profile_name 与 user_data_dir 或 browser_args 中的 --user-data-dir 同时出现。
+    """
+    if options.profile_name is None:
+        return options.user_data_dir
+    if options.user_data_dir:
+        raise ValueError("profile_name 与 user_data_dir 不能同时指定")
+    if any(
+        arg == "--user-data-dir" or arg.startswith("--user-data-dir=")
+        for arg in options.browser_args
+    ):
+        raise ValueError("profile_name 与 browser_args 中的 --user-data-dir 不能同时使用")
+    return str(resolve_profile_dir(options.profile_name))
+
+
 class BrowserManager:
     """Manages multiple browser instances."""
 
@@ -77,6 +103,7 @@ class BrowserManager:
     def __init__(self):
         self._instances: Dict[str, dict] = {}
         self._lock = asyncio.Lock()
+        self._profile_spawn_locks: Dict[str, asyncio.Lock] = {}
         self._spawn_diagnostics: Dict[str, Dict[str, Any]] = {}
         self._proxy_forwarders: Dict[str, AuthenticatedProxyForwarder] = {}
         self._idle_timeout_seconds_default = _parse_nonnegative_int_env(
@@ -221,6 +248,7 @@ class BrowserManager:
         sandbox: bool,
         headless: bool,
         user_data_dir: Optional[str],
+        profile_name: Optional[str],
     ) -> Dict[str, Any]:
         """Build redacted diagnostics for a spawned browser instance."""
         return {
@@ -232,6 +260,7 @@ class BrowserManager:
             "sandbox": sandbox,
             "headless": headless,
             "user_data_dir": user_data_dir,
+            "profile_name": profile_name,
         }
 
     @staticmethod
@@ -388,6 +417,19 @@ class BrowserManager:
             pass
         self._idle_reaper_task = None
 
+    async def _get_profile_spawn_lock(self, profile_name: str) -> asyncio.Lock:
+        """取得 profile 维度的 spawn 锁，保证同一目录不被并发启动。"""
+        async with self._lock:
+            return self._profile_spawn_locks.setdefault(profile_name, asyncio.Lock())
+
+    async def find_active_instance_by_profile(self, profile_name: str) -> Optional[str]:
+        """在既有实例池中查找该 profile 的活跃实例 ID。"""
+        async with self._lock:
+            for instance_id, data in self._instances.items():
+                if data["options"].profile_name == profile_name:
+                    return instance_id
+        return None
+
     async def spawn_browser(self, options: BrowserOptions) -> BrowserInstance:
         """
         Spawn a new browser instance with given options.
@@ -398,13 +440,41 @@ class BrowserManager:
         Returns:
             BrowserInstance: The spawned browser instance.
         """
+        user_data_dir = resolve_spawn_user_data_dir(options)
+        if options.profile_name is None:
+            return await self._spawn_browser_with_user_data_dir(options, user_data_dir)
+        profile_lock = await self._get_profile_spawn_lock(options.profile_name)
+        async with profile_lock:
+            existing = await self.find_active_instance_by_profile(options.profile_name)
+            if existing is not None:
+                raise Exception(
+                    f"Profile '{options.profile_name}' already has an active instance: {existing}"
+                )
+            return await self._spawn_browser_with_user_data_dir(options, user_data_dir)
+
+    async def _spawn_browser_with_user_data_dir(
+        self,
+        options: BrowserOptions,
+        user_data_dir: Optional[str],
+    ) -> BrowserInstance:
+        """
+        Spawn a new browser instance with given options.
+
+        Args:
+            options (BrowserOptions): Options for browser configuration.
+            user_data_dir (Optional[str]): 已解析的 profile 目录或调用方显式目录。
+
+        Returns:
+            BrowserInstance: The spawned browser instance.
+        """
         instance_id = str(uuid.uuid4())
 
         instance = BrowserInstance(
             instance_id=instance_id,
             headless=options.headless,
             user_agent=options.user_agent,
-            viewport={"width": options.viewport_width, "height": options.viewport_height}
+            viewport={"width": options.viewport_width, "height": options.viewport_height},
+            profile_name=options.profile_name,
         )
 
         browser: Optional[Browser] = None
@@ -445,7 +515,7 @@ class BrowserManager:
             debug_logger.log_info(
                 "browser_manager",
                 "spawn_browser",
-                f"Platform: {platform_info['system']} | Root: {platform_info['is_root']} | Container: {platform_info['is_container']} | Sandbox: {options.sandbox} | Browser: {browser_type} ({browser_executable})"
+                f"Platform: {platform_info['system']} | Root: {platform_info['is_root']} | Container: {platform_info['is_container']} | Sandbox: {options.sandbox} | Browser: {browser_type} ({browser_executable}) | Profile: {options.profile_name or '-'}"
             )
 
             caller_args = list(options.browser_args or [])
@@ -465,7 +535,7 @@ class BrowserManager:
 
             config = uc.Config(
                 headless=options.headless,
-                user_data_dir=options.user_data_dir,
+                user_data_dir=user_data_dir,
                 sandbox=options.sandbox,
                 browser_executable_path=browser_executable,
                 browser_args=launch_args
@@ -474,7 +544,7 @@ class BrowserManager:
             browser = await launch_browser(config)
             tab = browser.main_tab
             config_obj = getattr(browser, "config", None)
-            actual_user_data_dir = getattr(config_obj, "user_data_dir", options.user_data_dir)
+            actual_user_data_dir = getattr(config_obj, "user_data_dir", user_data_dir)
             uses_custom_data_dir = getattr(
                 config_obj,
                 "uses_custom_data_dir",
@@ -524,6 +594,7 @@ class BrowserManager:
                 sandbox=options.sandbox,
                 headless=options.headless,
                 user_data_dir=actual_user_data_dir,
+                profile_name=options.profile_name,
             )
             self._spawn_diagnostics[instance_id] = spawn_diagnostics
             if proxy_forwarder is not None:

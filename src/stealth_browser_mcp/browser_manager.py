@@ -621,7 +621,8 @@ class BrowserManager:
                 'state': instance.state.value,
                 'created_at': instance.created_at.isoformat(),
                 'current_url': getattr(tab, 'url', ''),
-                'title': 'Browser Instance'
+                'title': 'Browser Instance',
+                'profile_name': instance.profile_name
             })
 
         except BaseException as e:

@@ -229,7 +229,8 @@ async def spawn_browser(
     block_resources: Optional[List[str]] = None,
     extra_headers: Optional[Dict[str, str]] = None,
     user_data_dir: Optional[str] = None,
-    sandbox: Optional[Any] = None
+    sandbox: Optional[Any] = None,
+    profile_name: Optional[str] = None
 ) -> Dict[str, Any]:
     """
     Spawn a new browser instance.
@@ -247,6 +248,7 @@ async def spawn_browser(
         extra_headers (Dict[str, str]): Additional HTTP headers.
         user_data_dir (Optional[str]): Path to user data directory for persistent sessions.
         sandbox (Optional[Any]): Enable browser sandbox. Accepts bool, string ('true'/'false'), int (1/0), or None for auto-detect.
+        profile_name (Optional[str]): 持久 profile 名称，对应数据目录下 profiles/<name>；与 user_data_dir 互斥。
 
     Returns:
         Dict[str, Any]: Instance information including instance_id.
@@ -275,7 +277,8 @@ async def spawn_browser(
             block_resources=block_resources or [],
             extra_headers=extra_headers or {},
             user_data_dir=user_data_dir,
-            sandbox=sandbox
+            sandbox=sandbox,
+            profile_name=profile_name
         )
         instance = await browser_manager.spawn_browser(options)
         spawn_diagnostics = await browser_manager.get_spawn_diagnostics(instance.instance_id)
@@ -285,6 +288,7 @@ async def spawn_browser(
             "headless": instance.headless,
             "viewport": instance.viewport,
             "spawn_diagnostics": spawn_diagnostics or {},
+            "profile_name": instance.profile_name,
         }
     except Exception as e:
         message = str(e)
@@ -309,7 +313,8 @@ async def list_instances() -> List[Dict[str, Any]]:
             "state": inst.state,
             "current_url": inst.current_url,
             "title": inst.title,
-            "source": "active"
+            "source": "active",
+            "profile_name": inst.profile_name,
         })
     memory_ids = {inst.instance_id for inst in memory_instances}
     for instance_id, inst_data in storage_instances.get("instances", {}).items():
@@ -319,7 +324,9 @@ async def list_instances() -> List[Dict[str, Any]]:
                 "state": inst_data["state"] + " (stored)",
                 "current_url": inst_data["current_url"],
                 "title": inst_data["title"],
-                "source": "stored"
+                "source": "stored",
+                # 旧存储记录可能没有 profile_name 字段，缺失时返回 None
+                "profile_name": inst_data.get("profile_name"),
             })
     return result
 

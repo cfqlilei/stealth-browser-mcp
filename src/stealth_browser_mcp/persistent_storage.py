@@ -29,6 +29,7 @@ class InMemoryStorage:
                 'created_at': data.get('created_at', ''),
                 'current_url': data.get('current_url', ''),
                 'title': data.get('title', ''),
+                'profile_name': data.get('profile_name'),
                 'tabs': []
             }
             self._data['instances'][instance_id] = serializable_data

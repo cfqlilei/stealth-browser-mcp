@@ -52,18 +52,24 @@ class DataDirTestCase(unittest.TestCase):
 
 
 class InstancePoolTestCase(unittest.TestCase):
-    """隔离全局实例池，避免用例之间相互污染。"""
+    """隔离全局实例池与 spawn 锁，避免用例之间相互污染。"""
 
     def setUp(self):
         super().setUp()
         self.manager = server.browser_manager
         self._saved_instances = dict(self.manager._instances)
         self.manager._instances.clear()
+        self._saved_spawn_locks = dict(self.manager._profile_spawn_locks)
         self.addCleanup(self._restore_instances)
+        self.addCleanup(self._restore_spawn_locks)
 
     def _restore_instances(self):
         self.manager._instances.clear()
         self.manager._instances.update(self._saved_instances)
+
+    def _restore_spawn_locks(self):
+        self.manager._profile_spawn_locks.clear()
+        self.manager._profile_spawn_locks.update(self._saved_spawn_locks)
 
 
 class TestProfilePaths(DataDirTestCase):
@@ -185,8 +191,6 @@ class TestProfileInstanceLookup(InstancePoolTestCase):
         )
 
     def test_profile_spawn_lock_is_shared_per_profile(self):
-        self._saved_spawn_locks = dict(self.manager._profile_spawn_locks)
-        self.addCleanup(self._restore_spawn_locks)
         same_first = asyncio.run(self.manager._get_profile_spawn_lock("user-a"))
         same_second = asyncio.run(self.manager._get_profile_spawn_lock("user-a"))
         other = asyncio.run(self.manager._get_profile_spawn_lock("user-b"))
@@ -194,22 +198,9 @@ class TestProfileInstanceLookup(InstancePoolTestCase):
         self.assertIs(same_first, same_second)
         self.assertIsNot(same_first, other)
 
-    def _restore_spawn_locks(self):
-        self.manager._profile_spawn_locks.clear()
-        self.manager._profile_spawn_locks.update(self._saved_spawn_locks)
-
 
 class TestProfileSpawnConflict(DataDirTestCase, InstancePoolTestCase):
     """TC-004：同 profile 已有活跃实例时在启动浏览器前即失败。"""
-
-    def setUp(self):
-        super().setUp()
-        self._saved_spawn_locks = dict(self.manager._profile_spawn_locks)
-        self.addCleanup(self._restore_spawn_locks)
-
-    def _restore_spawn_locks(self):
-        self.manager._profile_spawn_locks.clear()
-        self.manager._profile_spawn_locks.update(self._saved_spawn_locks)
 
     def _inject_instance(self, instance_id, profile_name):
         self.manager._instances[instance_id] = {

@@ -8,6 +8,7 @@ import asyncio
 import os
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -34,42 +35,62 @@ class TestProfilePersistence(unittest.TestCase):
         previous_data_dir = os.environ.get(DATA_DIR_ENV)
         temp_dir = tempfile.TemporaryDirectory()
         os.environ[DATA_DIR_ENV] = temp_dir.name
-        instance_ids = []
         try:
-            first = asyncio.run(
-                server.spawn_browser.fn(profile_name=profile_name, headless=True)
-            )
-            instance_ids.append(first["instance_id"])
-            self.assertTrue(
-                asyncio.run(
-                    server.set_cookie.fn(
-                        first["instance_id"],
-                        name="tc007",
-                        value="v1",
-                        url="https://example.com",
-                    )
-                )
-            )
-            self.assertTrue(asyncio.run(server.close_instance.fn(first["instance_id"])))
-            instance_ids.remove(first["instance_id"])
+            async def run():
+                """全部工具调用共用一个事件循环。
 
-            profile_dir = paths.data_dir() / "profiles" / profile_name
-            self.assertTrue(profile_dir.is_dir(), profile_dir)
+                nodriver 的 CDP 连接绑定创建它的事件循环；逐次 asyncio.run 会让后续调用
+                操作已关闭循环上的连接，命令永远等不到回调而挂起。
+                """
+                instance_ids = []
 
-            second = asyncio.run(
-                server.spawn_browser.fn(profile_name=profile_name, headless=True)
-            )
-            instance_ids.append(second["instance_id"])
-            cookies = asyncio.run(server.get_cookies.fn(second["instance_id"]))
-            self.assertIn("tc007", {cookie.get("name") for cookie in cookies})
-            self.assertTrue(asyncio.run(server.close_instance.fn(second["instance_id"])))
-            instance_ids.remove(second["instance_id"])
-        finally:
-            for instance_id in instance_ids:
+                async def close_all():
+                    for instance_id in list(instance_ids):
+                        try:
+                            await server.close_instance.fn(instance_id)
+                            instance_ids.remove(instance_id)
+                        except Exception:
+                            pass
+
                 try:
-                    asyncio.run(server.close_instance.fn(instance_id))
-                except Exception:
-                    pass
+                    first = await server.spawn_browser.fn(
+                        profile_name=profile_name, headless=True
+                    )
+                    instance_ids.append(first["instance_id"])
+                    # 必须写持久 Cookie：会话 Cookie 在 Chrome 退出时按设计清除，
+                    # 用它断言跨重启保留会无条件失败。
+                    self.assertTrue(
+                        await server.set_cookie.fn(
+                            first["instance_id"],
+                            name="tc007",
+                            value="v1",
+                            url="https://example.com",
+                            expires=time.time() + 86400,
+                        )
+                    )
+                    self.assertTrue(
+                        await server.close_instance.fn(first["instance_id"])
+                    )
+                    instance_ids.remove(first["instance_id"])
+
+                    profile_dir = paths.data_dir() / "profiles" / profile_name
+                    self.assertTrue(profile_dir.is_dir(), profile_dir)
+
+                    second = await server.spawn_browser.fn(
+                        profile_name=profile_name, headless=True
+                    )
+                    instance_ids.append(second["instance_id"])
+                    cookies = await server.get_cookies.fn(second["instance_id"])
+                    self.assertIn("tc007", {cookie.get("name") for cookie in cookies})
+                    self.assertTrue(
+                        await server.close_instance.fn(second["instance_id"])
+                    )
+                    instance_ids.remove(second["instance_id"])
+                finally:
+                    await close_all()
+
+            asyncio.run(run())
+        finally:
             temp_dir.cleanup()
             if previous_data_dir is None:
                 os.environ.pop(DATA_DIR_ENV, None)

@@ -1127,7 +1127,8 @@ async def set_cookie(
     path: str = "/",
     secure: bool = False,
     http_only: bool = False,
-    same_site: Optional[str] = None
+    same_site: Optional[str] = None,
+    expires: Optional[float] = None
 ) -> bool:
     """
     Set a cookie.
@@ -1142,6 +1143,8 @@ async def set_cookie(
         secure (bool): Secure flag.
         http_only (bool): HttpOnly flag.
         same_site (Optional[str]): SameSite attribute ('Strict', 'Lax', or 'None').
+        expires (Optional[float]): Cookie 过期时间，Unix 时间戳（秒）。省略时为会话 Cookie，
+            Chrome 进程退出即清除；持久 profile 跨会话保留登录态时必须显式传入。
 
     Returns:
         bool: True if set successfully.
@@ -1173,6 +1176,11 @@ async def set_cookie(
             cookie["same_site"] = uc.cdp.network.CookieSameSite(same_site.capitalize())
         except ValueError:
             raise ValueError(f"Invalid same_site value: {same_site}. Use 'Strict', 'Lax', or 'None'.")
+    if expires is not None:
+        if expires <= 0:
+            raise ValueError(f"Invalid expires value: {expires}. 必须是大于 0 的 Unix 时间戳（秒）。")
+        # CDP 的 expires 参数是 TimeSinceEpoch，必须包装后才能交给 set_cookie
+        cookie["expires"] = uc.cdp.network.TimeSinceEpoch(expires)
     return await network_interceptor.set_cookie(tab, cookie)
 
 

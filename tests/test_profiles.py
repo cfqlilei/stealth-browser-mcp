@@ -10,6 +10,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+
+import nodriver as uc
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -27,6 +30,15 @@ def _accepts_null(schema):
     if schema.get("type") == "null":
         return True
     return any(_accepts_null(option) for option in schema.get("anyOf", []))
+
+
+def _load_tool_map():
+    """通过 MCP 客户端取回全部工具定义，键为工具名。"""
+    async def run():
+        async with Client(server.mcp) as client:
+            return {tool.name: tool for tool in await client.list_tools()}
+
+    return asyncio.run(run())
 
 
 class DataDirTestCase(unittest.TestCase):
@@ -317,11 +329,7 @@ class TestToolSchema(unittest.TestCase):
 
     @staticmethod
     def _load_tools():
-        async def run():
-            async with Client(server.mcp) as client:
-                return {tool.name: tool for tool in await client.list_tools()}
-
-        return asyncio.run(run())
+        return _load_tool_map()
 
     def test_spawn_browser_schema_exposes_nullable_profile_name(self):
         properties = self._load_tools()["spawn_browser"].inputSchema["properties"]
@@ -336,6 +344,49 @@ class TestToolSchema(unittest.TestCase):
                 self.assertNotIn(
                     "profile_name", tools[tool_name].inputSchema.get("properties", {})
                 )
+
+
+class TestPersistentCookie(unittest.TestCase):
+    """TC-009：set_cookie 支持 expires，让持久 profile 能保存跨会话 Cookie。"""
+
+    def test_set_cookie_schema_exposes_nullable_expires(self):
+        properties = _load_tool_map()["set_cookie"].inputSchema["properties"]
+        self.assertIn("expires", properties)
+        self.assertIsNone(properties["expires"].get("default"))
+        self.assertTrue(_accepts_null(properties["expires"]))
+
+    def _capture_cookie(self, **kwargs):
+        """调用 set_cookie 工具，截获传给 CDP 层的 cookie 字典。"""
+        captured = {}
+
+        async def fake_set_cookie(tab, cookie):
+            captured.update(cookie)
+            return True
+
+        async def fake_get_tab(instance_id):
+            return object()
+
+        with mock.patch.object(
+            server.network_interceptor, "set_cookie", fake_set_cookie
+        ), mock.patch.object(server.browser_manager, "get_tab", fake_get_tab):
+            result = asyncio.run(server.set_cookie.fn("instance-1", **kwargs))
+        return result, captured
+
+    def test_expires_is_forwarded_as_time_since_epoch(self):
+        result, cookie = self._capture_cookie(
+            name="token", value="v1", url="https://example.com", expires=1799999999.0
+        )
+        self.assertTrue(result)
+        # CDP 要求 expires 为 TimeSinceEpoch，纯 float 会在 to_json 时失败
+        self.assertIsInstance(cookie["expires"], uc.cdp.network.TimeSinceEpoch)
+        self.assertEqual(float(cookie["expires"]), 1799999999.0)
+
+    def test_cookie_stays_session_cookie_without_expires(self):
+        result, cookie = self._capture_cookie(
+            name="token", value="v1", url="https://example.com"
+        )
+        self.assertTrue(result)
+        self.assertNotIn("expires", cookie)
 
 
 if __name__ == "__main__":

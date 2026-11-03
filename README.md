@@ -357,8 +357,9 @@ client = Client(
 - `profile_name` is mutually exclusive with `user_data_dir` and with `--user-data-dir` in `browser_args`; passing both fails before the browser starts.
 - Only one active instance may use a profile at a time. A second spawn fails and reports the existing `instance_id`.
 - `close_instance` and idle reaping only stop the browser process; the profile directory is kept.
+- Cookies written without `expires` are session cookies: Chrome drops them on exit. Pass `set_cookie(..., expires=<unix seconds>)` to keep a login across restarts.
 - Without `profile_name`, behavior is unchanged: a temporary `uc_*` directory is used and removed on close.
-- Docker: mount the profiles directory to keep sessions across container restarts, for example `-v ./browser-profiles:/app/profiles` (a source checkout uses `/app` as its data directory).
+- Docker: set `STEALTH_BROWSER_MCP_DATA_DIR` and mount it so profiles survive container restarts; with the shipped Dockerfile the data directory is `/app`, so `-v ./browser-profiles:/app/profiles` is enough.
 - Profile directories are never cleaned up automatically. Remove unused ones yourself to control disk usage.
 
 ---
@@ -428,7 +429,7 @@ client = Client(
 | Tool | Description |
 |------|-------------|
 | `get_cookies()` | Read cookies |
-| `set_cookie()` | Set cookies |
+| `set_cookie()` | Set cookies; pass `expires` (Unix seconds) to survive a browser restart |
 | `clear_cookies()` | Clear cookies |
 
 </details>

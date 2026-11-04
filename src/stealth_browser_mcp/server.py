@@ -216,9 +216,28 @@ _register_manager_listeners()
 if DEBUG_LOGGING_ENABLED:
     debug_logger.enable()
 
+# 无 X server 的部署（容器）用该变量给出 headless 默认值，客户端不传参也能启动
+HEADLESS_DEFAULT_ENV = "BROWSER_HEADLESS_DEFAULT"
+
+
+def resolve_headless(value: Optional[bool]) -> bool:
+    """
+    解析 spawn_browser 实际使用的 headless 取值。
+
+    Args:
+        value (Optional[bool]): 客户端显式传入的值；None 表示未传。
+
+    Returns:
+        bool: 显式值优先；未传时读 BROWSER_HEADLESS_DEFAULT，未设置或非真值时为 False。
+    """
+    if value is not None:
+        return value
+    return os.getenv(HEADLESS_DEFAULT_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 @section_tool("browser-management")
 async def spawn_browser(
-    headless: bool = False,
+    headless: Optional[bool] = None,
     user_agent: Optional[str] = None,
     viewport_width: int = 1920,
     viewport_height: int = 1080,
@@ -236,7 +255,7 @@ async def spawn_browser(
     Spawn a new browser instance.
 
     Args:
-        headless (bool): Run in headless mode.
+        headless (Optional[bool]): Run in headless mode. When omitted, BROWSER_HEADLESS_DEFAULT decides; unset means headful.
         user_agent (Optional[str]): Custom user agent string.
         viewport_width (int): Viewport width in pixels.
         viewport_height (int): Viewport height in pixels.
@@ -255,6 +274,8 @@ async def spawn_browser(
     """
     try:
         from .platform_utils import sandbox_must_be_disabled
+
+        headless = resolve_headless(headless)
 
         if sandbox is None:
             sandbox = not sandbox_must_be_disabled()

@@ -1,7 +1,9 @@
 import asyncio
+import os
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -12,7 +14,7 @@ from stealth_browser_mcp import server
 
 # Tool parameters that default to None and must therefore accept an explicit null.
 NULL_DEFAULT_PARAMS = {
-    "spawn_browser": ["browser_args", "block_resources", "extra_headers"],
+    "spawn_browser": ["headless", "browser_args", "block_resources", "extra_headers"],
     "execute_cdp_command": ["params"],
     "discover_global_functions": ["context_id"],
     "call_javascript_function": ["args"],
@@ -50,6 +52,31 @@ class NullDefaultSchemaTests(unittest.TestCase):
 
         result = asyncio.run(run())
         self.assertFalse(result.is_error, result.content)
+
+
+class HeadlessDefaultTests(unittest.TestCase):
+    """无 X server 的部署（容器）靠环境变量给出 headless 默认值。"""
+
+    def test_explicit_value_wins_over_env(self):
+        with mock.patch.dict(os.environ, {"BROWSER_HEADLESS_DEFAULT": "true"}):
+            self.assertFalse(server.resolve_headless(False))
+        with mock.patch.dict(os.environ, {"BROWSER_HEADLESS_DEFAULT": "false"}):
+            self.assertTrue(server.resolve_headless(True))
+
+    def test_env_true_values(self):
+        for raw in ("1", "true", "TRUE", "yes", "on", " true "):
+            with self.subTest(raw=raw):
+                with mock.patch.dict(os.environ, {"BROWSER_HEADLESS_DEFAULT": raw}):
+                    self.assertTrue(server.resolve_headless(None))
+
+    def test_env_false_when_unset_or_not_true(self):
+        for raw in ("", "0", "false", "no", "off", "anything"):
+            with self.subTest(raw=raw):
+                with mock.patch.dict(os.environ, {"BROWSER_HEADLESS_DEFAULT": raw}):
+                    self.assertFalse(server.resolve_headless(None))
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("BROWSER_HEADLESS_DEFAULT", None)
+            self.assertFalse(server.resolve_headless(None))
 
 
 if __name__ == "__main__":

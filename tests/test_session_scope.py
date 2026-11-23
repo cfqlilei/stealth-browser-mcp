@@ -253,6 +253,31 @@ class TabResolutionTests(ManagerTestCase):
                 asyncio.run(self.manager.navigate("missing", "https://example.com"))
         self.assertIn("Instance not found: missing", str(caught.exception))
 
+    def test_concurrent_calls_in_one_session_share_one_tab(self):
+        """TC-001-2 并发边界：同会话并发调用只建一个 tab，不留孤儿 tab。"""
+        data = self.install_instance()
+        # 真实 CDP 建 tab 必然让出事件循环，替身默认不 await，这里显式让出以放大并发窗口
+        original_get = data["browser"].get
+
+        async def yielding_get(url, new_tab=False, new_window=False):
+            await asyncio.sleep(0)
+            return await original_get(url, new_tab=new_tab, new_window=new_window)
+
+        data["browser"].get = yielding_get
+
+        async def run():
+            with session_scope("session-a"):
+                return await asyncio.gather(
+                    self.manager.get_tab("i"),
+                    self.manager.get_tab("i"),
+                    self.manager.get_tab("i"),
+                )
+
+        tabs = asyncio.run(run())
+        self.assertEqual({id(tab) for tab in tabs}, {id(data["tabs"]["session-a"])})
+        # 默认 tab 之外只应多出一个 tab（同会话共享），不是三个
+        self.assertEqual(data["browser"].created, 2)
+
 
 class TwoSessionIsolationTests(ManagerTestCase):
     """TC-002：同实例双会话 tab 隔离。"""

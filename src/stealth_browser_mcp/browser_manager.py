@@ -110,6 +110,7 @@ class BrowserManager:
         self._instances: Dict[str, dict] = {}
         self._lock = asyncio.Lock()
         self._profile_spawn_locks: Dict[str, asyncio.Lock] = {}
+        self._scope_open_locks: Dict[tuple, asyncio.Lock] = {}
         self._spawn_diagnostics: Dict[str, Dict[str, Any]] = {}
         self._proxy_forwarders: Dict[str, AuthenticatedProxyForwarder] = {}
         self._idle_timeout_seconds_default = _parse_nonnegative_int_env(
@@ -869,6 +870,9 @@ class BrowserManager:
         """
         async with self._lock:
             data = self._instances.pop(instance_id, None)
+            # 实例关闭后其会话建 tab 锁已无意义，随实例一起回收
+            for key in [key for key in self._scope_open_locks if key[0] == instance_id]:
+                self._scope_open_locks.pop(key, None)
         if data is None:
             return False
 
@@ -1358,15 +1362,26 @@ class BrowserManager:
         Raises:
             Exception: 实例不存在。
         """
-        data = await self.get_instance(instance_id)
-        if not data:
-            raise Exception(f"Instance not found: {instance_id}")
-        tab = await data["browser"].get("about:blank", new_tab=True)
-        await self._set_current_tab(instance_id, tab, scope=scope)
+        # 同会话并发调用只允许建一个 tab：先取实例 + 会话维度的锁，再回读绑定
+        lock = await self._get_scope_open_lock(instance_id, scope)
+        async with lock:
+            data = await self.get_instance(instance_id)
+            if not data:
+                raise Exception(f"Instance not found: {instance_id}")
+            bound_tab = self._scope_tab(data, scope)
+            if bound_tab is not None and self._tab_is_open(data["browser"], bound_tab):
+                return bound_tab
+            tab = await data["browser"].get("about:blank", new_tab=True)
+            await self._set_current_tab(instance_id, tab, scope=scope)
+            async with self._lock:
+                if instance_id in self._instances:
+                    self._instances[instance_id].setdefault("navigation_count", {})[scope] = 0
+            return tab
+
+    async def _get_scope_open_lock(self, instance_id: str, scope: str) -> asyncio.Lock:
+        """取得实例 + 会话维度的建 tab 锁，保证同一会话并发调用共享同一 tab。"""
         async with self._lock:
-            if instance_id in self._instances:
-                self._instances[instance_id].setdefault("navigation_count", {})[scope] = 0
-        return tab
+            return self._scope_open_locks.setdefault((instance_id, scope), asyncio.Lock())
 
     async def get_tab(
         self,

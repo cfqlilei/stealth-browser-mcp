@@ -69,7 +69,7 @@ class TestProfilePersistence(unittest.TestCase):
                         )
                     )
                     self.assertTrue(
-                        await server.close_instance.fn(first["instance_id"])
+                        (await server.close_instance.fn(first["instance_id"]))["released"]
                     )
                     instance_ids.remove(first["instance_id"])
 
@@ -83,7 +83,7 @@ class TestProfilePersistence(unittest.TestCase):
                     cookies = await server.get_cookies.fn(second["instance_id"])
                     self.assertIn("tc007", {cookie.get("name") for cookie in cookies})
                     self.assertTrue(
-                        await server.close_instance.fn(second["instance_id"])
+                        (await server.close_instance.fn(second["instance_id"]))["released"]
                     )
                     instance_ids.remove(second["instance_id"])
                 finally:

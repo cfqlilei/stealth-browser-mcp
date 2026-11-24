@@ -218,6 +218,20 @@ class SessionScopeModuleTests(ManagerTestCase):
         self.assertEqual(seen["session"], "session-a")
         self.assertIsNone(caller_session())
 
+    def test_client_session_end_keeps_instances(self):
+        """TC-014：MCP 客户端会话结束不得关闭实例（模型每轮一次连接，断开不等于用户收尾）。"""
+        data = self.install_instance()
+
+        async def run():
+            # lifespan 用的是 server 模块级 manager，这里替换成本用例的隔离实例
+            with mock.patch.object(server, "browser_manager", self.manager):
+                async with server.app_lifespan(None):
+                    pass
+            return self.manager._instances.get("i")
+
+        self.assertIs(asyncio.run(run()), data)
+        self.assertNotEqual(data["instance"].state.value, "closed")
+
 
 class TabResolutionTests(ManagerTestCase):
     """TC-001：会话作用域解析 tab。"""

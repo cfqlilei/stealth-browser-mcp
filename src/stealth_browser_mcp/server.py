@@ -116,45 +116,20 @@ def apply_disabled_sections() -> None:
 @asynccontextmanager
 async def app_lifespan(server):
     """
-    Manage application lifecycle with proper cleanup.
+    Start the idle reaper for the lifetime of the process.
+
+    这个 lifespan 由 MCP SDK 在**每个客户端会话**建立/断开时执行，不是进程级：
+    浏览器实例必须跨客户端会话存活（模型每轮一次连接，断开不代表用户收尾），
+    所以这里只做幂等的 reaper 启动，不在退出时关闭任何实例。
+    实例只由「按 tab 空闲回收」与显式 close_instance 释放；进程退出时的
+    Chrome 清理由 process_cleanup 的 atexit/SIGTERM/SIGINT 钩子承担。
 
     Args:
         server (Any): The server instance for which the lifespan is being managed.
     """
     debug_logger.log_info("server", "startup", "Starting Browser Automation MCP Server...")
-    try:
-        await browser_manager.start_idle_reaper()
-        yield
-    finally:
-        debug_logger.log_info("server", "shutdown", "Shutting down Browser Automation MCP Server...")
-        try:
-            await browser_manager.stop_idle_reaper()
-        except Exception as e:
-            debug_logger.log_error("server", "cleanup", e)
-        try:
-            await browser_manager.close_all()
-            debug_logger.log_info("server", "cleanup", "All browser instances closed")
-        except Exception as e:
-            debug_logger.log_error("server", "cleanup", e)
-        
-        try:
-            process_cleanup._cleanup_all_tracked()
-            debug_logger.log_info("server", "cleanup", "Process cleanup complete")
-        except Exception as e:
-            debug_logger.log_error("server", "cleanup", f"Process cleanup failed: {e}")
-        try:
-            persistent_instances = persistent_storage.list_instances()
-            if persistent_instances.get("instances"):
-                debug_logger.log_info(
-                    "server",
-                    "storage_cleanup",
-                    f"Clearing in-memory storage with {len(persistent_instances['instances'])} instances...",
-                )
-                persistent_storage.clear_all()
-                debug_logger.log_info("server", "storage_cleanup", "In-memory storage cleared")
-        except Exception as e:
-            debug_logger.log_error("server", "storage_cleanup", e)
-        debug_logger.log_info("server", "shutdown", "Browser Automation MCP Server shutdown complete")
+    await browser_manager.start_idle_reaper()
+    yield
 
 mcp = FastMCP(
     name="Browser Automation MCP",

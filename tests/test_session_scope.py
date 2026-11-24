@@ -563,6 +563,10 @@ class InstanceVisibilityTests(ManagerTestCase):
 class IdleReapTests(ManagerTestCase):
     """TC-006：按 tab 空闲回收。"""
 
+    def test_default_idle_timeout_covers_ten_minute_session(self):
+        """TC-016：默认空闲上限必须大于「用户挂着页面十分钟再回来」的间隔。"""
+        self.assertGreater(browser_manager_module.BrowserManager.DEFAULT_IDLE_TIMEOUT_SECONDS, 600)
+
     def _install_two_sessions(self):
         browser = FakeBrowser()
         tab_a = browser.new_tab()

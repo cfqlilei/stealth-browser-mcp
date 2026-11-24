@@ -103,7 +103,8 @@ def resolve_spawn_user_data_dir(options: BrowserOptions) -> Optional[str]:
 class BrowserManager:
     """Manages multiple browser instances."""
 
-    DEFAULT_IDLE_TIMEOUT_SECONDS = 600
+    # 默认 30 分钟：用户常把页面挂着、十分钟以上再回来，600 秒会误回收掉仍要用的实例
+    DEFAULT_IDLE_TIMEOUT_SECONDS = 1800
     DEFAULT_IDLE_REAPER_INTERVAL_SECONDS = 60
 
     def __init__(self):

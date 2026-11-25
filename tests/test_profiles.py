@@ -21,6 +21,7 @@ from fastmcp import Client
 
 from stealth_browser_mcp import browser_manager, models, paths, server
 from stealth_browser_mcp.persistent_storage import persistent_storage
+from stealth_browser_mcp.session_scope import session_scope
 
 DATA_DIR_ENV = "STEALTH_BROWSER_MCP_DATA_DIR"
 
@@ -212,7 +213,7 @@ class TestProfileInstanceLookup(InstancePoolTestCase):
 
 
 class TestProfileSpawnConflict(DataDirTestCase, InstancePoolTestCase):
-    """TC-004：同 profile 已有活跃实例时在启动浏览器前即失败。"""
+    """TC-004：无会话作用域时同 profile 二次 spawn 报冲突，有作用域时复用实例。"""
 
     def _inject_instance(self, instance_id, profile_name):
         self.manager._instances[instance_id] = {
@@ -238,6 +239,32 @@ class TestProfileSpawnConflict(DataDirTestCase, InstancePoolTestCase):
         # 冲突分支在 launch 之前返回：实例池与磁盘目录均不得变化
         self.assertEqual(set(self.manager._instances), instance_ids_before)
         self.assertFalse((self.data_root / "profiles").exists())
+
+    def test_scoped_spawn_reuses_active_instance(self):
+        """会话作用域内同 profile 复用既有实例，并为该会话绑定新 tab。"""
+        self._inject_instance("active-1", "user-a")
+        launch = mock.AsyncMock()
+        open_scope_tab = mock.AsyncMock()
+        with mock.patch.object(
+            browser_manager,
+            "resolve_spawn_user_data_dir",
+            lambda options: "/tmp/fake-profile",
+        ), mock.patch.object(
+            self.manager, "_spawn_browser_with_user_data_dir", launch
+        ), mock.patch.object(
+            self.manager, "_open_scope_tab", open_scope_tab
+        ):
+            with session_scope("session-a"):
+                instance, reused = asyncio.run(
+                    self.manager.spawn_browser(
+                        models.BrowserOptions(profile_name="user-a")
+                    )
+                )
+        # 复用分支不启动 Chrome，只为调用会话新建 tab 绑定
+        self.assertEqual(instance.instance_id, "active-1")
+        self.assertTrue(reused)
+        open_scope_tab.assert_awaited_once_with("active-1", "session-a")
+        launch.assert_not_awaited()
 
 
 class TestDefaultBehavior(unittest.TestCase):

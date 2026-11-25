@@ -16,6 +16,8 @@ from typing import Any, Dict, List, Optional, Union
 
 import nodriver as uc
 from fastmcp import FastMCP
+from fastmcp.server.dependencies import get_http_headers
+from fastmcp.server.middleware import Middleware
 from fastmcp.tools.tool import ToolResult
 from mcp.types import ImageContent, TextContent
 from pydantic_core import to_json
@@ -40,6 +42,7 @@ from .persistent_storage import persistent_storage
 from .progressive_element_cloner import progressive_element_cloner
 from .response_handler import response_handler
 from .screenshot_encoder import DEFAULT_QUALITY, fit_screenshot, validate_options as validate_screenshot_options
+from .session_scope import SESSION_HEADER, caller_session, scope_key, session_scope
 from .stdio_guard import install_stdio_guard
 from .platform_utils import validate_browser_environment, get_platform_info
 from .process_cleanup import process_cleanup
@@ -113,45 +116,20 @@ def apply_disabled_sections() -> None:
 @asynccontextmanager
 async def app_lifespan(server):
     """
-    Manage application lifecycle with proper cleanup.
+    Start the idle reaper for the lifetime of the process.
+
+    这个 lifespan 由 MCP SDK 在**每个客户端会话**建立/断开时执行，不是进程级：
+    浏览器实例必须跨客户端会话存活（模型每轮一次连接，断开不代表用户收尾），
+    所以这里只做幂等的 reaper 启动，不在退出时关闭任何实例。
+    实例只由「按 tab 空闲回收」与显式 close_instance 释放；进程退出时的
+    Chrome 清理由 process_cleanup 的 atexit/SIGTERM/SIGINT 钩子承担。
 
     Args:
         server (Any): The server instance for which the lifespan is being managed.
     """
     debug_logger.log_info("server", "startup", "Starting Browser Automation MCP Server...")
-    try:
-        await browser_manager.start_idle_reaper()
-        yield
-    finally:
-        debug_logger.log_info("server", "shutdown", "Shutting down Browser Automation MCP Server...")
-        try:
-            await browser_manager.stop_idle_reaper()
-        except Exception as e:
-            debug_logger.log_error("server", "cleanup", e)
-        try:
-            await browser_manager.close_all()
-            debug_logger.log_info("server", "cleanup", "All browser instances closed")
-        except Exception as e:
-            debug_logger.log_error("server", "cleanup", e)
-        
-        try:
-            process_cleanup._cleanup_all_tracked()
-            debug_logger.log_info("server", "cleanup", "Process cleanup complete")
-        except Exception as e:
-            debug_logger.log_error("server", "cleanup", f"Process cleanup failed: {e}")
-        try:
-            persistent_instances = persistent_storage.list_instances()
-            if persistent_instances.get("instances"):
-                debug_logger.log_info(
-                    "server",
-                    "storage_cleanup",
-                    f"Clearing in-memory storage with {len(persistent_instances['instances'])} instances...",
-                )
-                persistent_storage.clear_all()
-                debug_logger.log_info("server", "storage_cleanup", "In-memory storage cleared")
-        except Exception as e:
-            debug_logger.log_error("server", "storage_cleanup", e)
-        debug_logger.log_info("server", "shutdown", "Browser Automation MCP Server shutdown complete")
+    await browser_manager.start_idle_reaper()
+    yield
 
 mcp = FastMCP(
     name="Browser Automation MCP",
@@ -173,6 +151,29 @@ mcp = FastMCP(
     auth=create_http_auth_provider(HTTP_AUTH_TOKEN),
     lifespan=app_lifespan,
 )
+
+
+class SessionScopeMiddleware(Middleware):
+    """把 x-jianda-session 请求头写入调用会话作用域。"""
+
+    async def on_call_tool(self, context, call_next):
+        """
+        在一次 tools/call 期间提供调用方会话，调用结束后复原。
+
+        Args:
+            context (Any): FastMCP 中间件上下文。
+            call_next (Any): 下游处理函数。
+
+        Returns:
+            Any: 下游处理结果。
+        """
+        # get_http_headers() 在 stdio 或无请求上下文时返回空字典，不会抛异常
+        session_id = get_http_headers().get(SESSION_HEADER)
+        with session_scope(session_id):
+            return await call_next(context)
+
+
+mcp.add_middleware(SessionScopeMiddleware())
 
 browser_manager = BrowserManager()
 network_interceptor = NetworkInterceptor()
@@ -270,7 +271,7 @@ async def spawn_browser(
         profile_name (Optional[str]): 持久 profile 名称，对应数据目录下 profiles/<name>；与 user_data_dir 互斥。
 
     Returns:
-        Dict[str, Any]: Instance information including instance_id.
+        Dict[str, Any]: Instance information including instance_id; reused 表示是否复用既有实例。
     """
     try:
         from .platform_utils import sandbox_must_be_disabled
@@ -301,7 +302,7 @@ async def spawn_browser(
             sandbox=sandbox,
             profile_name=profile_name
         )
-        instance = await browser_manager.spawn_browser(options)
+        instance, reused = await browser_manager.spawn_browser(options)
         spawn_diagnostics = await browser_manager.get_spawn_diagnostics(instance.instance_id)
         return {
             "instance_id": instance.instance_id,
@@ -310,6 +311,7 @@ async def spawn_browser(
             "viewport": instance.viewport,
             "spawn_diagnostics": spawn_diagnostics or {},
             "profile_name": instance.profile_name,
+            "reused": reused,
         }
     except Exception as e:
         message = str(e)
@@ -320,15 +322,22 @@ async def spawn_browser(
 @section_tool("browser-management")
 async def list_instances() -> List[Dict[str, Any]]:
     """
-    List all active browser instances.
+    List the browser instances visible to the calling session.
 
     Returns:
-        List[Dict[str, Any]]: List of browser instances with their current state.
+        List[Dict[str, Any]]: 有会话作用域时只含本会话绑定的实例，元素 my_tab 为 True；
+        无会话作用域时返回全量实例，my_tab 为 False。
     """
+    session_id = caller_session()
+    visible_ids = None
+    if session_id is not None:
+        visible_ids = await browser_manager.instance_ids_for_scope(scope_key())
     memory_instances = await browser_manager.list_instances()
     storage_instances = persistent_storage.list_instances()
     result = []
     for inst in memory_instances:
+        if visible_ids is not None and inst.instance_id not in visible_ids:
+            continue
         result.append({
             "instance_id": inst.instance_id,
             "state": inst.state,
@@ -336,33 +345,38 @@ async def list_instances() -> List[Dict[str, Any]]:
             "title": inst.title,
             "source": "active",
             "profile_name": inst.profile_name,
+            "my_tab": session_id is not None,
         })
     memory_ids = {inst.instance_id for inst in memory_instances}
-    for instance_id, inst_data in storage_instances.get("instances", {}).items():
-        if instance_id not in memory_ids:
-            result.append({
-                "instance_id": inst_data["instance_id"],
-                "state": inst_data["state"] + " (stored)",
-                "current_url": inst_data["current_url"],
-                "title": inst_data["title"],
-                "source": "stored",
-                # 旧存储记录可能没有 profile_name 字段，缺失时返回 None
-                "profile_name": inst_data.get("profile_name"),
-            })
+    # 存储记录没有会话绑定，只在无作用域调用时返回
+    if visible_ids is None:
+        for instance_id, inst_data in storage_instances.get("instances", {}).items():
+            if instance_id not in memory_ids:
+                result.append({
+                    "instance_id": inst_data["instance_id"],
+                    "state": inst_data["state"] + " (stored)",
+                    "current_url": inst_data["current_url"],
+                    "title": inst_data["title"],
+                    "source": "stored",
+                    # 旧存储记录可能没有 profile_name 字段，缺失时返回 None
+                    "profile_name": inst_data.get("profile_name"),
+                    "my_tab": False,
+                })
     return result
 
 @section_tool("browser-management")
-async def close_instance(instance_id: str) -> bool:
+async def close_instance(instance_id: str) -> Dict[str, Any]:
     """
-    Close a browser instance.
+    Release the calling session's tab, or stop the whole instance without a session.
 
     Args:
         instance_id (str): Browser instance ID.
 
     Returns:
-        bool: True if closed successfully.
+        Dict[str, Any]: released 表示本会话释放成功；instance_closed 表示浏览器实例已关闭。
     """
-    return await browser_manager.close_instance(instance_id)
+    released, instance_closed = await browser_manager.close_instance(instance_id)
+    return {"released": released, "instance_closed": instance_closed}
 
 @section_tool("browser-management")
 async def get_instance_state(instance_id: str) -> Optional[Dict[str, Any]]:

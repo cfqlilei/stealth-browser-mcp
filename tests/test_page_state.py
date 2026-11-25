@@ -155,7 +155,7 @@ class GetPageStateBrowserTests(unittest.TestCase):
 
         async def run():
             manager = BrowserManager()
-            instance = await manager.spawn_browser(
+            instance, _ = await manager.spawn_browser(
                 BrowserOptions(headless=True, user_agent=HEADLESS_USER_AGENT)
             )
             try:

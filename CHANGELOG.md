@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog and adheres to Semantic Versioning where practical.
 
-## [Unreleased]
+## [0.4.0] - 2026-11-24
 ### Added
 - **PyPI package** - `pipx install browserstealthmcp` installs a `stealth-browser-mcp` command, and `uvx browserstealthmcp` runs it without installing. The PyPI name differs because `stealth-browser-mcp` on PyPI belongs to an unrelated project. Installing from the GitHub URL works too. MCP clients can use `"command": "stealth-browser-mcp"` instead of a venv interpreter and script path. `python -m stealth_browser_mcp` works too. The code moved into a real `stealth_browser_mcp` package under `src/`, the JavaScript templates ship as package data, and `pyproject.toml` has a build system and console script. `python src/server.py` still works for existing configs (#38).
 - **`STEALTH_BROWSER_MCP_DATA_DIR`** - Sets where element clones and large responses are written. An installed package defaults to the per-user data directory, and the file upload allowlist defaults to an `uploads` folder inside it. A clone keeps using the repo root for both.
@@ -19,6 +19,10 @@ The format is based on Keep a Changelog and adheres to Semantic Versioning where
 - **Launch flags benchmark target** - Fails when the real Chrome command line has automation, sandbox-disabling, or unsupported flags.
 - **Input fidelity benchmark target** - Checks that `click_element` and `type_text` produce trusted events in a real order without touching the page DOM.
 - **Tests** - `tests/test_js_values.py`, `tests/test_element_cloners.py`, and `tests/test_hooks_and_proxy.py` cover result conversion, template escaping, cloner data paths, hook matching, proxy parsing, and debug log export. CI now runs the unit test suite.
+
+- **Per-session tab isolation** - A `x-jianda-session` request header scopes every call to a caller session. Each session gets its own tab inside a shared instance, so two sessions driving the same site no longer overwrite each other's page. `spawn_browser` returns `reused: true` and binds a new tab when the profile already has a live instance instead of failing. `close_instance` releases only the caller's tab and returns `{released, instance_closed}`, closing the browser only when the last session leaves. Idle reaping works per tab. `list_instances` is narrowed to the caller's instances and marks them with `my_tab`. Calls without the header keep the previous default-tab semantics.
+- **`MAX_BROWSER_INSTANCES`** - Caps live browser instances at 5 by default (`BROWSER_MAX_INSTANCES` overrides). A spawn that exceeds the cap waits up to 60 seconds for a slot and then fails with a clear message instead of growing without bound.
+- **`session_scope` module** - `SESSION_HEADER`, `DEFAULT_SCOPE`, the caller-session context variable, and an h8 digest helper so logs never carry the raw session identifier.
 
 ### Fixed
 - **macOS disk leak** - Chrome on macOS copied its whole app bundle into a `code_sign_clone` folder at every launch and only removed it on a clean exit, so crashed or killed instances left about 1 to 2 GB behind each time. Chrome now starts with `MacAppCodeSignClone` turned off, merged into a single `--disable-features` switch with nodriver's defaults and any caller features. Verified on a macOS runner with Chrome 155: one leftover clone per killed launch before, none after (#40).
@@ -61,6 +65,12 @@ The format is based on Keep a Changelog and adheres to Semantic Versioning where
 - HTTP transport binds to `127.0.0.1` by default and warns on stderr when bound to another host without an auth token.
 - `hot_reload` refuses to run while browser instances are open, so they are not orphaned.
 - Removed the unused `response_stage_hooks` module and unused JavaScript templates.
+
+- **`close_instance` return type** - Now returns `{released, instance_closed}` instead of a bare boolean. Callers switching on the old value must be updated.
+- **Repeated spawn on the same profile** - With a session scope the second `spawn_browser` reuses the live instance and binds a new tab; the `Profile '<name>' already has an active instance` error now only applies to calls without a session header.
+- **`BROWSER_IDLE_TIMEOUT` default** - Raised from 600 to 1800 seconds. A 10-minute gap between turns is normal user behaviour, and the old default reaped instances that were still in use.
+- **Instance lifetime is no longer tied to the MCP client session** - The FastMCP lifespan runs once per client connection, so closing instances there dropped every browser as soon as a client disconnected, which made cross-turn reuse impossible. Instances are now released only by per-tab idle reaping or an explicit `close_instance`; process exit still cleans up Chrome through the existing atexit/SIGTERM hooks.
+- **Concurrent tab creation is serialized per session** - Parallel calls in one session share a single tab; previously each could open its own, leaving orphan tabs that idle reaping could not see.
 
 ### Removed
 - **`create_python_binding`** - Removed for security. It ran arbitrary Python from the client on the server host with `exec()`, any website could call the binding it exposed, and the bridge never delivered calls to Python. Use the page binding tools instead.

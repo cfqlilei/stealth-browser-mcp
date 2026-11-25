@@ -49,7 +49,7 @@ def manager_with(browser, current):
     manager._instances["i"] = {
         "browser": browser,
         "tab": current,
-        "navigation_count": 0,
+        "navigation_count": {},
         "options": BrowserOptions(),
         "init_scripts": [],
         "configured_tabs": set(),

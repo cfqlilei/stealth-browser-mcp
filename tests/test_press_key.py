@@ -221,7 +221,7 @@ class PressKeyBrowserTests(unittest.IsolatedAsyncioTestCase):
         from stealth_browser_mcp.models import BrowserOptions
 
         manager = BrowserManager()
-        instance = await manager.spawn_browser(
+        instance, _ = await manager.spawn_browser(
             BrowserOptions(headless=True, user_agent=HEADLESS_USER_AGENT)
         )
         try:

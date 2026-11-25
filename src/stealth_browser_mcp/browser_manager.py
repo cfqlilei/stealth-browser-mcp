@@ -28,6 +28,7 @@ from .proxy_utils import (
     parse_proxy_config,
     redact_launch_arg,
 )
+from .session_scope import DEFAULT_SCOPE, caller_session, scope_key, session_log_label
 
 HEADLESS_UA_TOKEN = "HeadlessChrome/"
 HEADLESS_UA_PROBE_TIMEOUT = 40.0
@@ -39,6 +40,11 @@ TARGET_UPDATE_EVENTS = (
     uc.cdp.target.TargetCrashed,
 )
 PROCESS_EXIT_TIMEOUT = 3.0
+
+# 浏览器实例闸门：需要新建实例且已达上限时等待释放，超时即失败
+MAX_BROWSER_INSTANCES = int(os.getenv("BROWSER_MAX_INSTANCES", "5"))
+INSTANCE_WAIT_TIMEOUT_SECONDS = 60.0
+INSTANCE_WAIT_POLL_SECONDS = 1.0
 
 
 def _parse_nonnegative_int_env(
@@ -97,13 +103,15 @@ def resolve_spawn_user_data_dir(options: BrowserOptions) -> Optional[str]:
 class BrowserManager:
     """Manages multiple browser instances."""
 
-    DEFAULT_IDLE_TIMEOUT_SECONDS = 600
+    # 默认 30 分钟：用户常把页面挂着、十分钟以上再回来，600 秒会误回收掉仍要用的实例
+    DEFAULT_IDLE_TIMEOUT_SECONDS = 1800
     DEFAULT_IDLE_REAPER_INTERVAL_SECONDS = 60
 
     def __init__(self):
         self._instances: Dict[str, dict] = {}
         self._lock = asyncio.Lock()
         self._profile_spawn_locks: Dict[str, asyncio.Lock] = {}
+        self._scope_open_locks: Dict[tuple, asyncio.Lock] = {}
         self._spawn_diagnostics: Dict[str, Dict[str, Any]] = {}
         self._proxy_forwarders: Dict[str, AuthenticatedProxyForwarder] = {}
         self._idle_timeout_seconds_default = _parse_nonnegative_int_env(
@@ -325,20 +333,26 @@ class BrowserManager:
             return self._idle_timeout_seconds_default
         return max(int(override), 0)
 
-    async def touch_instance(self, instance_id: str) -> bool:
+    async def touch_instance(self, instance_id: str, scope: Optional[str] = None) -> bool:
         """
-        Update the last-activity timestamp for a browser instance.
+        Update last-activity timestamps for a browser instance and one session tab.
 
         Args:
             instance_id (str): Browser instance id.
+            scope (Optional[str]): 会话作用域键；为空时取当前调用作用域。
 
         Returns:
             bool: True if the instance exists and was touched.
         """
+        target_scope = scope or scope_key()
         async with self._lock:
-            if instance_id not in self._instances:
+            data = self._instances.get(instance_id)
+            if data is None:
                 return False
-            self._instances[instance_id]["instance"].update_activity()
+            data["instance"].update_activity()
+            tab_activity = data.get("tab_activity")
+            if tab_activity is not None:
+                tab_activity[target_scope] = datetime.now()
             return True
 
     async def _run_idle_reaper(self) -> None:
@@ -353,7 +367,7 @@ class BrowserManager:
                         debug_logger.log_info(
                             "browser_manager",
                             "idle_reaper",
-                            f"Closed {closed_count} idle browser instance(s)",
+                            f"Reaped {closed_count} idle session tab(s)",
                         )
                     if finalized_profiles:
                         debug_logger.log_info(
@@ -430,27 +444,65 @@ class BrowserManager:
                     return instance_id
         return None
 
-    async def spawn_browser(self, options: BrowserOptions) -> BrowserInstance:
+    async def _wait_for_instance_slot(self) -> None:
         """
-        Spawn a new browser instance with given options.
+        等待浏览器实例名额；活跃实例数低于上限时立即返回。
+
+        Raises:
+            Exception: 等待超过 INSTANCE_WAIT_TIMEOUT_SECONDS 仍无空位。
+        """
+        deadline = time.monotonic() + INSTANCE_WAIT_TIMEOUT_SECONDS
+        while True:
+            async with self._lock:
+                active = len(self._instances)
+            if active < MAX_BROWSER_INSTANCES:
+                return
+            if time.monotonic() >= deadline:
+                raise Exception(
+                    f"等待浏览器实例释放超时（{INSTANCE_WAIT_TIMEOUT_SECONDS:g} 秒）"
+                )
+            await asyncio.sleep(INSTANCE_WAIT_POLL_SECONDS)
+
+    async def spawn_browser(self, options: BrowserOptions) -> Tuple[BrowserInstance, bool]:
+        """
+        Spawn or reuse a browser instance for the calling session.
 
         Args:
             options (BrowserOptions): Options for browser configuration.
 
         Returns:
-            BrowserInstance: The spawned browser instance.
+            Tuple[BrowserInstance, bool]: 实例与是否复用了既有实例。
+
+        Raises:
+            Exception: 无会话作用域时同 profile 已有活跃实例，或等待实例名额超时。
         """
         user_data_dir = resolve_spawn_user_data_dir(options)
         if options.profile_name is None:
-            return await self._spawn_browser_with_user_data_dir(options, user_data_dir)
+            await self._wait_for_instance_slot()
+            instance = await self._spawn_browser_with_user_data_dir(options, user_data_dir)
+            return instance, False
         profile_lock = await self._get_profile_spawn_lock(options.profile_name)
         async with profile_lock:
             existing = await self.find_active_instance_by_profile(options.profile_name)
             if existing is not None:
-                raise Exception(
-                    f"Profile '{options.profile_name}' already has an active instance: {existing}"
-                )
-            return await self._spawn_browser_with_user_data_dir(options, user_data_dir)
+                if caller_session() is None:
+                    raise Exception(
+                        f"Profile '{options.profile_name}' already has an active instance: {existing}"
+                    )
+                data = await self.get_instance(existing)
+                if data is not None:
+                    scope = scope_key()
+                    if self._scope_tab(data, scope) is None:
+                        await self._open_scope_tab(existing, scope)
+                    debug_logger.log_info(
+                        "browser_manager",
+                        "spawn_browser",
+                        f"Reused instance {existing} for session {session_log_label(scope)}",
+                    )
+                    return data["instance"], True
+            await self._wait_for_instance_slot()
+            instance = await self._spawn_browser_with_user_data_dir(options, user_data_dir)
+            return instance, False
 
     async def _spawn_browser_with_user_data_dir(
         self,
@@ -600,13 +652,17 @@ class BrowserManager:
             if proxy_forwarder is not None:
                 self._proxy_forwarders[instance_id] = proxy_forwarder
 
+            # 初始 tab 归属发起 spawn 的会话；其它会话复用时各自新建 tab
+            scope = scope_key()
             async with self._lock:
                 self._instances[instance_id] = {
                     'browser': browser,
                     'tab': tab,
+                    'tabs': {scope: tab},
+                    'tab_activity': {scope: datetime.now()},
                     'instance': instance,
                     'options': options,
-                    'navigation_count': 0,
+                    'navigation_count': {scope: 0},
                     'init_scripts': init_scripts,
                     'configured_tabs': configured_tabs,
                     'idle_timeout_seconds': idle_timeout_seconds,
@@ -697,7 +753,108 @@ class BrowserManager:
         async with self._lock:
             return [data['instance'] for data in self._instances.values()]
 
-    async def close_instance(self, instance_id: str) -> bool:
+    async def instance_ids_for_scope(self, scope: str) -> set:
+        """
+        List the instance IDs bound to one session scope.
+
+        Args:
+            scope (str): 会话作用域键。
+
+        Returns:
+            set: 绑定该作用域的实例 ID 集合。
+        """
+        async with self._lock:
+            return {
+                instance_id
+                for instance_id, data in self._instances.items()
+                if self._scope_tab(data, scope) is not None
+            }
+
+    async def close_instance(self, instance_id: str) -> Tuple[bool, bool]:
+        """
+        Close the calling session's tab, or the whole instance without a session.
+
+        Args:
+            instance_id (str): The ID of the browser instance to close.
+
+        Returns:
+            Tuple[bool, bool]: (released, instance_closed)；会话未绑定该实例时按不存在处理。
+
+        Raises:
+            Exception: 会话作用域未绑定该实例。
+        """
+        if caller_session() is not None:
+            return await self._release_session_tab(instance_id)
+        closed = await self._close_instance_fully(instance_id)
+        return closed, closed
+
+    async def _release_session_tab(self, instance_id: str) -> Tuple[bool, bool]:
+        """
+        释放调用会话在实例上的 tab 绑定。
+
+        Args:
+            instance_id (str): Browser instance id.
+
+        Returns:
+            Tuple[bool, bool]: (released, instance_closed)
+
+        Raises:
+            Exception: 实例不存在或调用会话未绑定该实例。
+        """
+        scope = scope_key()
+        data = await self.get_instance(instance_id)
+        tab = self._scope_tab(data, scope)
+        if tab is None:
+            raise Exception(f"Instance not found: {instance_id}")
+        return await self._release_scope_tab(instance_id, scope, tab)
+
+    async def _release_scope_tab(
+        self,
+        instance_id: str,
+        scope: str,
+        tab: Tab,
+    ) -> Tuple[bool, bool]:
+        """
+        Unbind and close one session tab, closing the instance when no tab remains.
+
+        Args:
+            instance_id (str): Browser instance id.
+            scope (str): 会话作用域键。
+            tab (Tab): 该作用域绑定的 tab。
+
+        Returns:
+            Tuple[bool, bool]: (released, instance_closed)
+        """
+        async with self._lock:
+            data = self._instances.get(instance_id)
+            if data is None:
+                return False, False
+            tabs = data.setdefault('tabs', {})
+            if tabs.get(scope) is not tab:
+                return False, False
+            tabs.pop(scope, None)
+            data.setdefault('tab_activity', {}).pop(scope, None)
+            data.setdefault('navigation_count', {}).pop(scope, None)
+            if data.get('tab') is tab:
+                # 默认 tab 被释放后回落到仍存活的会话 tab，避免默认字段悬空
+                data['tab'] = next(iter(tabs.values()), None)
+            configured_tabs = data.get('configured_tabs')
+            remaining = bool(tabs)
+
+        target_id = self._get_tab_target_id(tab)
+        if configured_tabs is not None and target_id is not None:
+            configured_tabs.discard(target_id)
+        try:
+            await tab.close()
+        except Exception:
+            pass
+
+        if remaining:
+            return True, False
+        await self._close_instance_fully(instance_id)
+        return True, True
+
+    async def _close_instance_fully(self, instance_id: str) -> bool:
         """
         Close and remove a browser instance.
 
@@ -714,6 +871,9 @@ class BrowserManager:
         """
         async with self._lock:
             data = self._instances.pop(instance_id, None)
+            # 实例关闭后其会话建 tab 锁已无意义，随实例一起回收
+            for key in [key for key in self._scope_open_locks if key[0] == instance_id]:
+                self._scope_open_locks.pop(key, None)
         if data is None:
             return False
 
@@ -863,14 +1023,14 @@ class BrowserManager:
         )
         return any(marker in message for marker in recoverable_markers)
 
-    async def _replace_main_tab(
+    async def _replace_session_tab(
         self,
         instance_id: str,
         reason: str,
         close_existing: bool = True,
     ) -> Optional[Tab]:
         """
-        Replace the tracked main tab for an instance with a fresh about:blank tab.
+        Replace the calling session's tab with a fresh about:blank tab.
 
         Args:
             instance_id (str): Browser instance id.
@@ -884,8 +1044,11 @@ class BrowserManager:
         if not data:
             return None
 
+        scope = scope_key()
+        previous_tab = self._scope_tab(data, scope)
+        if previous_tab is None and scope == DEFAULT_SCOPE:
+            previous_tab = data.get("tab")
         browser = data["browser"]
-        previous_tab = data.get("tab")
         try:
             new_tab = await browser.get("about:blank", new_tab=True)
         except Exception:
@@ -910,21 +1073,21 @@ class BrowserManager:
                 except Exception:
                     pass
 
-        await self._set_current_tab(instance_id, new_tab)
+        await self._set_current_tab(instance_id, new_tab, scope=scope)
         async with self._lock:
             if instance_id in self._instances:
-                self._instances[instance_id]["navigation_count"] = 0
+                self._instances[instance_id].setdefault("navigation_count", {})[scope] = 0
 
         debug_logger.log_info(
             "browser_manager",
-            "_replace_main_tab",
-            f"Replaced main tab for {instance_id}: {reason}",
+            "_replace_session_tab",
+            f"Replaced session tab for {instance_id}: {reason} (session={session_log_label(scope)})",
         )
         return new_tab
 
     async def get_navigation_tab(self, instance_id: str) -> Optional[Tab]:
         """
-        Get a healthy tab for navigation, recovering from stale tracked tabs when needed.
+        Get a healthy tab for navigation in the calling session's scope.
 
         Args:
             instance_id (str): Browser instance id.
@@ -937,14 +1100,17 @@ class BrowserManager:
             return None
 
         browser = data["browser"]
-        tracked_tab = data.get("tab")
-        navigation_count = data.get("navigation_count", 0)
+        scope = scope_key()
+        tracked_tab = self._scope_tab(data, scope)
+        if tracked_tab is None and scope == DEFAULT_SCOPE:
+            tracked_tab = data.get("tab")
+        navigation_count = data.get("navigation_count", {}).get(scope, 0)
 
         if (
             self._tab_recycle_navigations > 0
             and navigation_count >= self._tab_recycle_navigations
         ):
-            return await self._replace_main_tab(
+            return await self._replace_session_tab(
                 instance_id,
                 reason=f"navigation recycle threshold {self._tab_recycle_navigations} reached",
             )
@@ -957,7 +1123,7 @@ class BrowserManager:
                     if self._get_tab_target_id(candidate_tab) == tracked_target_id:
                         return candidate_tab
 
-            if browser.tabs:
+            if scope == DEFAULT_SCOPE and browser.tabs:
                 fallback_tab = browser.tabs[0]
                 await self._set_current_tab(instance_id, fallback_tab)
                 return fallback_tab
@@ -968,7 +1134,7 @@ class BrowserManager:
                 f"Tab health check failed for {instance_id}: {error}",
             )
 
-        return await self._replace_main_tab(
+        return await self._replace_session_tab(
             instance_id,
             reason="tracked tab missing or invalid",
             close_existing=False,
@@ -1069,7 +1235,7 @@ class BrowserManager:
             if attempt == 0:
                 tab = await self.get_navigation_tab(instance_id)
             else:
-                tab = await self._replace_main_tab(
+                tab = await self._replace_session_tab(
                     instance_id,
                     reason=f"recovering after navigation failure: {type(last_error).__name__ if last_error else 'unknown'}",
                 )
@@ -1112,12 +1278,16 @@ class BrowserManager:
 
                 await self.update_instance_state(instance_id, final_url, title)
 
+                scope = scope_key()
                 async with self._lock:
-                    if instance_id in self._instances:
-                        self._instances[instance_id]["tab"] = tab
-                        self._instances[instance_id]["navigation_count"] = (
-                            self._instances[instance_id].get("navigation_count", 0) + 1
-                        )
+                    data = self._instances.get(instance_id)
+                    if data is not None:
+                        data.setdefault("tabs", {})[scope] = tab
+                        data.setdefault("tab_activity", {})[scope] = datetime.now()
+                        navigation_counts = data.setdefault("navigation_count", {})
+                        navigation_counts[scope] = navigation_counts.get(scope, 0) + 1
+                        if scope == DEFAULT_SCOPE:
+                            data["tab"] = tab
 
                 return {
                     "url": final_url,
@@ -1141,33 +1311,115 @@ class BrowserManager:
             finally:
                 self._remove_tab_handler(tab, event_type, handler)
 
+    @staticmethod
+    def _scope_tab(data: Optional[dict], scope: str) -> Optional[Tab]:
+        """
+        Return the tab bound to one session scope.
+
+        Args:
+            data (Optional[dict]): 实例登记数据。
+            scope (str): 会话作用域键。
+
+        Returns:
+            Optional[Tab]: 已绑定的 tab，未绑定时为 None。
+        """
+        if not data:
+            return None
+        tabs = data.get("tabs")
+        if not tabs:
+            return None
+        return tabs.get(scope)
+
+    async def _bind_scope_tab(self, instance_id: str, scope: str, tab: Tab) -> None:
+        """
+        Bind an already configured tab to a session scope.
+
+        Args:
+            instance_id (str): Browser instance id.
+            scope (str): 会话作用域键。
+            tab (Tab): 要绑定的 tab。
+        """
+        async with self._lock:
+            data = self._instances.get(instance_id)
+            if data is None:
+                return
+            data.setdefault("tabs", {})[scope] = tab
+            data.setdefault("tab_activity", {})[scope] = datetime.now()
+            data.setdefault("navigation_count", {}).setdefault(scope, 0)
+            if scope == DEFAULT_SCOPE:
+                data["tab"] = tab
+
+    async def _open_scope_tab(self, instance_id: str, scope: str) -> Tab:
+        """
+        Open and configure a fresh tab for one session scope.
+
+        Args:
+            instance_id (str): Browser instance id.
+            scope (str): 会话作用域键。
+
+        Returns:
+            Tab: 新建并绑定的 tab。
+
+        Raises:
+            Exception: 实例不存在。
+        """
+        # 同会话并发调用只允许建一个 tab：先取实例 + 会话维度的锁，再回读绑定
+        lock = await self._get_scope_open_lock(instance_id, scope)
+        async with lock:
+            data = await self.get_instance(instance_id)
+            if not data:
+                raise Exception(f"Instance not found: {instance_id}")
+            bound_tab = self._scope_tab(data, scope)
+            if bound_tab is not None and self._tab_is_open(data["browser"], bound_tab):
+                return bound_tab
+            tab = await data["browser"].get("about:blank", new_tab=True)
+            await self._set_current_tab(instance_id, tab, scope=scope)
+            async with self._lock:
+                if instance_id in self._instances:
+                    self._instances[instance_id].setdefault("navigation_count", {})[scope] = 0
+            return tab
+
+    async def _get_scope_open_lock(self, instance_id: str, scope: str) -> asyncio.Lock:
+        """取得实例 + 会话维度的建 tab 锁，保证同一会话并发调用共享同一 tab。"""
+        async with self._lock:
+            return self._scope_open_locks.setdefault((instance_id, scope), asyncio.Lock())
+
     async def get_tab(
         self,
         instance_id: str,
         touch_activity: bool = True,
     ) -> Optional[Tab]:
         """
-        Get the main tab for a browser instance.
+        Get the calling session's tab for a browser instance.
 
         Args:
             instance_id (str): The ID of the browser instance.
             touch_activity (bool): Whether retrieving the tab should refresh last activity.
 
-        If the tracked tab was closed or crashed, another open tab (or a fresh
-        configured tab) takes its place.
+        会话作用域已绑定时返回该 tab；绑定失效或非默认会话未绑定时新建
+        about:blank tab；无会话头调用落在实例默认 tab。
 
         Returns:
-            Optional[Tab]: The main tab if found, else None.
+            Optional[Tab]: The session tab if found, else None.
         """
         data = await self.get_instance(instance_id)
         if not data:
             return None
         if touch_activity:
             await self.touch_instance(instance_id)
-        tab = data['tab']
-        if not self._tab_is_open(data['browser'], tab):
-            return await self.get_navigation_tab(instance_id) or tab
-        return tab
+
+        scope = scope_key()
+        browser = data["browser"]
+        bound_tab = self._scope_tab(data, scope)
+        if bound_tab is not None and self._tab_is_open(browser, bound_tab):
+            return bound_tab
+        if scope == DEFAULT_SCOPE:
+            default_tab = data.get("tab")
+            if default_tab is not None and self._tab_is_open(browser, default_tab):
+                await self._bind_scope_tab(instance_id, scope, default_tab)
+                return default_tab
+            return await self.get_navigation_tab(instance_id)
+        return await self._open_scope_tab(instance_id, scope)
 
     def _tab_is_open(self, browser: Browser, tab: Optional[Tab]) -> bool:
         """
@@ -1300,24 +1552,28 @@ class BrowserManager:
             data.setdefault("configured_tabs", set()),
         )
 
-    async def _set_current_tab(self, instance_id: str, tab: Tab) -> None:
+    async def _set_current_tab(
+        self,
+        instance_id: str,
+        tab: Tab,
+        scope: Optional[str] = None,
+    ) -> None:
         """
-        Make a tab the instance's current tab.
+        Make a tab current for one session scope.
 
         The tab is configured if needed and dynamic hook interception moves to it.
 
         Args:
             instance_id (str): Browser instance ID.
             tab (Tab): New current tab.
+            scope (Optional[str]): 会话作用域键；为空时按默认作用域处理并更新实例默认 tab。
 
         Returns:
             None
         """
         await self._ensure_tab_configured(instance_id, tab)
         await self._setup_dynamic_hooks(tab, instance_id)
-        async with self._lock:
-            if instance_id in self._instances:
-                self._instances[instance_id]["tab"] = tab
+        await self._bind_scope_tab(instance_id, scope or DEFAULT_SCOPE, tab)
 
     async def open_tab(self, instance_id: str, url: str = "about:blank") -> Tab:
         """
@@ -1520,7 +1776,7 @@ class BrowserManager:
         is_current = self._get_tab_target_id(data.get("tab")) == tab_id
         remaining = [tab for tab in browser.tabs if self._get_tab_target_id(tab) != tab_id]
         if not remaining:
-            await self._replace_main_tab(
+            await self._replace_session_tab(
                 instance_id,
                 reason="closing the last open tab",
                 close_existing=False,
@@ -1672,20 +1928,19 @@ class BrowserManager:
 
     async def cleanup_inactive(self, timeout_seconds: Optional[int] = None) -> int:
         """
-        Clean up inactive browser instances.
+        Reap idle session tabs and close instances that no session uses.
 
         Args:
             timeout_seconds (Optional[int]): Override timeout in seconds for all instances. Uses per-instance values when None.
 
         Returns:
-            int: Number of instances selected for idle cleanup.
+            int: Number of reaped session tabs.
         """
         now = datetime.now()
 
-        to_close = []
+        expired = []
         async with self._lock:
             for instance_id, data in self._instances.items():
-                instance = data['instance']
                 effective_timeout = (
                     timeout_seconds
                     if timeout_seconds is not None
@@ -1693,16 +1948,20 @@ class BrowserManager:
                 )
                 if effective_timeout <= 0:
                     continue
-                if (now - instance.last_activity).total_seconds() > effective_timeout:
-                    to_close.append(instance_id)
+                tabs = data.get("tabs") or {}
+                tab_activity = data.get("tab_activity") or {}
+                instance_activity = data['instance'].last_activity
+                for scope, tab in tabs.items():
+                    last_activity = tab_activity.get(scope, instance_activity)
+                    if (now - last_activity).total_seconds() > effective_timeout:
+                        expired.append((instance_id, scope, tab))
 
-        if to_close:
-            await asyncio.gather(
-                *(self.close_instance(instance_id) for instance_id in to_close),
-                return_exceptions=True,
-            )
-
-        return len(to_close)
+        reaped = 0
+        for instance_id, scope, tab in expired:
+            released, _ = await self._release_scope_tab(instance_id, scope, tab)
+            if released:
+                reaped += 1
+        return reaped
 
     async def close_all(self):
         """
@@ -1713,6 +1972,6 @@ class BrowserManager:
         instance_ids = list(self._instances.keys())
         if instance_ids:
             await asyncio.gather(
-                *(self.close_instance(instance_id) for instance_id in instance_ids),
+                *(self._close_instance_fully(instance_id) for instance_id in instance_ids),
                 return_exceptions=True,
             )
